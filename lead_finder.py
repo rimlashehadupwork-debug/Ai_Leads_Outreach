@@ -27,6 +27,7 @@ from playwright.sync_api import sync_playwright
 
 MODEL = "gemini-3.5-flash-lite"
 CSV_PATH = Path(__file__).with_name("leads.csv")
+MANUAL_LOOKUP_PATH = Path(__file__).with_name("manual_lookup.csv")
 REQUIRED_FIELDS = [
     "name",
     "email",
@@ -60,6 +61,11 @@ EMAIL_PATTERN = re.compile(
     r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
     re.IGNORECASE,
 )
+VALID_EMAIL_PATTERN = re.compile(
+    r"^[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,6}$",
+    re.IGNORECASE,
+)
+FREE_EMAIL_DOMAINS = {"gmail.com", "yahoo.com", "outlook.com", "hotmail.com"}
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -302,10 +308,32 @@ def _extract_page(response: requests.Response) -> tuple[str, str]:
     return text, response.text
 
 
-def _find_emails(page_html: str) -> list[str]:
+def _is_valid_public_email(address: str, root_domain: str) -> bool:
+    address = address.strip().lower()
+    if len(address) > 254 or not VALID_EMAIL_PATTERN.fullmatch(address):
+        return False
+    email_domain = address.rsplit("@", 1)[1]
+    if email_domain in FREE_EMAIL_DOMAINS:
+        return True
+    root_domain = root_domain.strip().lower().removeprefix("www.")
+    return bool(root_domain) and (
+        email_domain == root_domain or email_domain.endswith(f".{root_domain}")
+    )
+
+
+def _find_emails(page_html: str, root_domain: str) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
-    for match in EMAIL_PATTERN.findall(page_html):
+    soup = BeautifulSoup(page_html, "html.parser")
+    for element in soup(["script", "style", "noscript"]):
+        element.decompose()
+    candidates: list[str] = []
+    for anchor in soup.select('a[href^="mailto:"]'):
+        href = unquote(anchor.get("href", "").split(":", 1)[1].split("?", 1)[0])
+        candidates.extend(EMAIL_PATTERN.findall(href))
+    candidates.extend(EMAIL_PATTERN.findall(soup.get_text(" ", strip=True)))
+
+    for match in candidates:
         address = match.strip(".,;:!?()[]{}<>\"'").lower()
         if not address or address in seen:
             continue
@@ -323,52 +351,115 @@ def _find_emails(page_html: str) -> list[str]:
             )
         ):
             continue
-        if len(address) > 254:
+        if not _is_valid_public_email(address, root_domain):
             continue
         seen.add(address)
         found.append(address)
     return found
 
 
-def _fetch_business(url: str) -> tuple[str, str] | None:
+def _search_serper_email(root_domain: str, api_key: str) -> list[str]:
+    try:
+        response = requests.post(
+            "https://google." + "serper.dev/search",
+            headers={
+                "X-API-KEY": api_key,
+                "Content-Type": "application/json",
+            },
+            json={"q": f'"@{root_domain}"'},
+            timeout=10,
+        )
+        response.raise_for_status()
+        results = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        log("SKIPPED", f"Serper email search failed for {root_domain}: {exc}")
+        return []
+
+    if not isinstance(results, dict):
+        log("SKIPPED", f"Serper returned an invalid response for {root_domain}.")
+        return []
+    organic_results = results.get("organic", [])
+    if not isinstance(organic_results, list):
+        log("SKIPPED", f"Serper returned invalid search results for {root_domain}.")
+        return []
+    snippets = " ".join(
+        str(item.get("snippet", ""))
+        for item in organic_results
+        if isinstance(item, dict)
+    )
+    return _find_emails(snippets, root_domain)
+
+
+def _fetch_business(url: str, api_key: str | None = None) -> tuple[str, str] | None:
     """Return one public email and up to 2,500 chars of visible site text."""
     homepage = _homepage_url(url)
+    root_domain = _business_domain(homepage)
+    if not root_domain:
+        return None
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT, "Accept": "text/html"})
     texts: list[str] = []
     emails: list[str] = []
-    for page_url in (homepage,):
+    page_paths = ("", "/contact", "/contact-us", "/about", "/privacy", "/privacy-policy")
+    for path in page_paths:
+        page_url = homepage if not path else urljoin(homepage, path)
         try:
             response = session.get(page_url, timeout=10)
+            if response.status_code == 404:
+                continue
             response.raise_for_status()
             text, html = _extract_page(response)
             texts.append(text)
-            emails.extend(_find_emails(html))
+            emails.extend(_find_emails(html, root_domain))
         except requests.RequestException as exc:
             log("SKIPPED", f"Could not fetch {page_url}: {exc}")
-            return None
 
     if not emails:
-        for path in ("/contact", "/contact-us"):
-            contact_url = urljoin(homepage, path)
-            try:
-                response = session.get(contact_url, timeout=10)
-                if response.status_code == 404:
-                    continue
-                response.raise_for_status()
-                text, html = _extract_page(response)
-                texts.append(text)
-                emails.extend(_find_emails(html))
-                if emails:
-                    break
-            except requests.RequestException:
-                continue
-
+        serper_key = (api_key or os.getenv("SERPER_API_KEY", "")).strip()
+        if serper_key:
+            emails = _search_serper_email(root_domain, serper_key)
+        else:
+            log("SKIPPED", "SERPER_API_KEY is unavailable for email fallback search.")
     if not emails:
         log("SKIPPED", f"No public contact email found on {homepage}.")
         return None
     visible_text = " ".join(texts)[:2500]
     return emails[0], visible_text
+
+
+def _append_manual_lookup(business_name: str, website: str) -> bool:
+    business_name = business_name.strip()
+    website = website.strip()
+    existing_names: set[str] = set()
+    existing_websites: set[str] = set()
+    if MANUAL_LOOKUP_PATH.exists() and MANUAL_LOOKUP_PATH.stat().st_size:
+        with MANUAL_LOOKUP_PATH.open("r", newline="", encoding="utf-8-sig") as file:
+            reader = csv.DictReader(file)
+            if reader.fieldnames != ["business_name", "website"]:
+                raise ValueError(
+                    f"{MANUAL_LOOKUP_PATH} must contain business_name,website columns."
+                )
+            for row in reader:
+                existing_names.add((row.get("business_name") or "").strip().casefold())
+                existing_websites.add(
+                    (row.get("website") or "").strip().rstrip("/").casefold()
+                )
+
+    if (
+        business_name.casefold() in existing_names
+        or website.rstrip("/").casefold() in existing_websites
+    ):
+        return False
+
+    write_header = not MANUAL_LOOKUP_PATH.exists() or not MANUAL_LOOKUP_PATH.stat().st_size
+    with MANUAL_LOOKUP_PATH.open("a", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=["business_name", "website"])
+        if write_header:
+            writer.writeheader()
+        writer.writerow({"business_name": business_name, "website": website})
+        file.flush()
+        os.fsync(file.fileno())
+    return True
 
 
 def _enrich_business(
@@ -501,8 +592,10 @@ def discover_leads(niche: str, city: str, limit: int) -> int:
             break
         log("SEARCHING", f"Checking {title} ({domain}).")
         try:
-            scraped = _fetch_business(url)
+            scraped = _fetch_business(url, SERPER_API_KEY.strip())
             if not scraped:
+                if _append_manual_lookup(title, _homepage_url(url)):
+                    log("MANUAL", f"Added {title} to {MANUAL_LOOKUP_PATH.name}.")
                 continue
             email_address, website_text = scraped
             log("SCRAPED", f"Found public contact address on {domain}.")

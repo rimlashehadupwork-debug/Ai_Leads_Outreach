@@ -25,7 +25,7 @@ from google.genai import types
 
 
 MODEL = "gemini-3.5-flash-lite"
-MAX_DAILY_EMAILS = 25
+MAX_DAILY_EMAILS = 15
 CSV_PATH = Path(__file__).with_name("leads.csv")
 CSV_FIELDS = [
     "name",
