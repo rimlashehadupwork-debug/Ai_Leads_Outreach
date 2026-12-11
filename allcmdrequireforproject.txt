@@ -1,0 +1,44 @@
+
+1. requirements.txt Code
+
+Copy and paste these exact 5 lines into your requirements.txt file:
+text
+google-genai
+python-dotenv
+duckduckgo-search
+requests
+beautifulsoup4
+Use code with caution.
+(Note: smtplib, imaplib, email, csv, re, json, time, random, and argparse are already built into Python, so you do not need to add them to requirements.txt.)
+
+2. All Terminal Commands You Need
+
+Run these commands one by one in your VS Code terminal:
+
+Step 1: Install All Packages
+
+bash
+pip install -r requirements.txt
+Use code with caution.
+(If pip is not recognized on Windows, use python -m pip install -r requirements.txt instead.)
+
+Step 2: Find & Enrich Real Business Leads
+
+bash
+python lead_finder.py --query "dental clinic Austin Texas" --limit 15
+Use code with caution.
+(You can change "dental clinic Austin Texas" to any niche and city, such as "real estate agency Miami FL" or "roofing contractor Dallas TX".)
+
+Step 3: Test Your Outreach Script Safely (No Emails Sent)
+
+bash
+python ai_outreach.py --test
+Use code with caution.
+
+Step 4: Start Live Automated Outreach & Auto-Replies
+
+bash
+python ai_outreach.py
+Use code with caution.
+(Press Ctrl + C in the terminal whenever you want to stop the script.)
+Once you run pip install -r requirements.txt and lead_finder.py, let me know if all packages install cleanly or if any dependency or scraping error pops up in your terminal.
