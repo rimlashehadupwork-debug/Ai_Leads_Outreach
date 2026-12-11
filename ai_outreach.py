@@ -13,7 +13,7 @@ import smtplib
 import ssl
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.message import EmailMessage
 from email.utils import parseaddr
 from pathlib import Path
@@ -133,8 +133,12 @@ def generate_cold_email(
     website_or_niche: str,
     pain_point: str,
 ) -> tuple[str, str]:
-    """Generate a concise, truthful offer email and a 3-to-5-word subject."""
+    """Generate a concise, truthful offer email and a subject line."""
     sender_name = _setting("SENDER_NAME", required=False, default="Rimla") or "Rimla"
+    pain_point = " ".join(pain_point.split()) or (
+        "patients currently have to call or fill out a static form instead of "
+        "getting instant 24/7 answers"
+    )
     client = _gemini_client()
     response = client.models.generate_content(
         model=MODEL,
@@ -150,7 +154,7 @@ def generate_cold_email(
             system_instruction=(
                 "Sound like a helpful human founder; avoid buzzwords. Return JSON "
                 "with exactly three string keys: subject, compliment, pain_summary. The subject "
-                "must be natural, lowercase-friendly, and 3 to 5 words. The compliment "
+                "must be natural, lowercase-friendly, and 2 to 8 words. The compliment "
                 "must be a genuine phrase of at most 4 words, supported by the "
                 "business context. pain_summary must be specific, evidence-based, "
                 "and at most 8 words. No URL."
@@ -159,33 +163,45 @@ def generate_cold_email(
             temperature=0.6,
         ),
     )
-    result = _parse_json_response(_response_text(response))
-    subject = str(result.get("subject", "")).strip()
-    compliment = str(result.get("compliment", "")).strip().rstrip(".!? ")
-    pain_summary = str(result.get("pain_summary", "")).strip().rstrip(".!? ")
-    subject_words = subject.split()
-    if not 3 <= len(subject_words) <= 5:
-        raise ValueError("Gemini generated a subject outside the 3-to-5-word limit.")
+    try:
+        result = _parse_json_response(_response_text(response))
+    except (RuntimeError, ValueError) as exc:
+        log("OUTBOUND", f"Gemini returned an unusable email suggestion; using fallbacks: {exc}")
+        result = {}
+
+    subject_value = result.get("subject")
+    subject = subject_value.strip() if isinstance(subject_value, str) else ""
+    compliment_value = result.get("compliment")
+    compliment = (
+        compliment_value.strip().rstrip(".!? ")
+        if isinstance(compliment_value, str)
+        else ""
+    )
+    pain_summary_value = result.get("pain_summary")
+    pain_summary = (
+        pain_summary_value.strip().rstrip(".!? ")
+        if isinstance(pain_summary_value, str)
+        else ""
+    )
+    if not 2 <= len(subject.split()) <= 8:
+        subject = f"quick idea for {business_name.lower()}"
     if (
         not compliment
         or len(compliment.split()) > 4
         or "\n" in compliment
         or URL_PATTERN.search(compliment)
     ):
-        raise ValueError("Gemini generated an invalid business compliment.")
+        compliment = f"love what you've built at {business_name}"
     if (
         not pain_summary
         or len(pain_summary.split()) > 8
         or "\n" in pain_summary
         or URL_PATTERN.search(pain_summary)
     ):
-        raise ValueError("Gemini generated an invalid pain-point summary.")
+        pain_summary = pain_point.rstrip(".!? ")
 
     recipient_name = " ".join(name.split())
     business = " ".join(business_name.split())
-    observed_issue = " ".join(pain_point.split()).rstrip(".!? ")
-    if not recipient_name or not business or not observed_issue:
-        raise ValueError("Lead details are incomplete; refusing to generate an email.")
     observation = f"I like {business}'s {compliment}; I noticed {pain_summary}."
     body = (
         f"Hi {recipient_name},\n\n"
@@ -194,12 +210,11 @@ def generate_cold_email(
         "Mind if I put together a live preview? Zero charge.\n\n"
         f"- {sender_name}"
     )
-    if len(body.split()) >= 75:
-        raise ValueError("Gemini generated an email that is not under 75 words.")
-    if URL_PATTERN.search(body):
-        raise ValueError("Gemini generated a URL in the first email; refusing to send.")
-    if not body.endswith(f"- {sender_name}"):
-        raise ValueError("Gemini generated an email with an invalid sign-off.")
+    body = URL_PATTERN.sub("", body)
+    body = re.sub(r"[ \t]+", " ", body)
+    body = re.sub(r" +([,.;!?])", r"\1", body)
+    body = re.sub(r"\n[ \t]+", "\n", body)
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
     return subject, body
 
 
@@ -232,6 +247,7 @@ def _sent_today(rows: list[dict[str, str]]) -> int:
         stamp = row.get("last_contacted", "")
         if not stamp or row.get("status", "").upper() not in {
             "SENT",
+            "FOLLOWED_UP",
             "REPLIED",
             "UNSUBSCRIBED",
         }:
@@ -281,6 +297,77 @@ def process_outbound_leads(max_sends: int = 1, sleep_between: bool = True) -> in
                 time.sleep(random.randint(180, 420))
         except Exception as exc:
             log("OUTBOUND", f"Could not send to {row.get('email', '(unknown)')}: {exc}")
+    return sent
+
+
+def process_followups() -> int:
+    """Send one consented follow-up to each eligible lead, respecting the daily cap."""
+    fields, rows = _read_csv()
+    remaining_today = max(0, MAX_DAILY_EMAILS - _sent_today(rows))
+    if remaining_today == 0:
+        log("SKIPPED", f"Daily send cap of {MAX_DAILY_EMAILS} reached; skipping follow-ups.")
+        return 0
+
+    now = datetime.now().astimezone()
+    candidates: list[dict[str, str]] = []
+    for row in rows:
+        if (
+            row.get("status", "").upper() != "SENT"
+            or row.get("consent_to_email", "NO").upper() != "YES"
+        ):
+            continue
+        stamp = row.get("last_contacted", "")
+        try:
+            last_contacted = datetime.fromisoformat(stamp).astimezone()
+        except (ValueError, OverflowError):
+            log(
+                "SKIPPED",
+                f"Invalid last_contacted timestamp for {row.get('email', '(unknown)')}.",
+            )
+            continue
+        if now - last_contacted > timedelta(hours=72):
+            candidates.append(row)
+
+    sent = 0
+    for row in candidates[:remaining_today]:
+        try:
+            response = _gemini_client().models.generate_content(
+                model=MODEL,
+                contents=(
+                    "Write one short, polite follow-up bump asking whether the recipient "
+                    "would like to see a free homepage and AI assistant preview. "
+                    "Do not include any links. Keep it under 35 words.\n"
+                    f"Business: {row['business_name']}"
+                ),
+                config=types.GenerateContentConfig(
+                    system_instruction=(
+                        "Write only the email body, with no subject line. Be polite and "
+                        "low-pressure. Keep it under 35 words and include zero URLs."
+                    ),
+                    temperature=0.4,
+                ),
+            )
+            body = _response_text(response)
+            contains_link = re.search(
+                r"(?:https?://|www\.|\b(?:[\w-]+\.)+[A-Za-z]{2,}\b)",
+                body,
+                re.IGNORECASE,
+            )
+            if len(body.split()) >= 35 or contains_link:
+                body = (
+                    "Hi, just checking in - would you like to see the free homepage "
+                    "and AI assistant preview? No pressure either way."
+                )
+
+            subject = f"Re: quick idea for {row['business_name'].lower()}"
+            _send_outbound(row, subject, body)
+            row["status"] = "FOLLOWED_UP"
+            row["last_contacted"] = datetime.now().astimezone().isoformat(timespec="seconds")
+            _write_csv(fields, rows)
+            sent += 1
+            log("FOLLOW-UP", f"Sent to {row['email']} ({row['business_name']}).")
+        except Exception as exc:
+            log("FOLLOW-UP", f"Could not send to {row.get('email', '(unknown)')}: {exc}")
     return sent
 
 
@@ -479,7 +566,11 @@ def check_and_reply_to_leads() -> int:
                         log("SKIPPED", f"Marked {sender} unsubscribed; no reply sent.")
                     elif row.get("consent_to_email", "NO").upper() != "YES":
                         log("SKIPPED", f"No reply sent to {sender}: email consent is not recorded.")
-                    elif row.get("status", "").upper() not in {"SENT", "REPLIED"}:
+                    elif row.get("status", "").upper() not in {
+                        "SENT",
+                        "FOLLOWED_UP",
+                        "REPLIED",
+                    }:
                         log("SKIPPED", f"No active sent thread for {sender}.")
                     else:
                         booking_link = _setting("BOOKING_LINK")
@@ -500,6 +591,28 @@ def check_and_reply_to_leads() -> int:
                             _write_csv(fields, rows)
                             replied += 1
                             log("REPLIED", f"Replied to {sender}.")
+                            notification = EmailMessage()
+                            notification["From"] = address
+                            notification["To"] = _setting(
+                                "NOTIFY_EMAIL",
+                                required=False,
+                                default="rimlashehad@gmail.com",
+                            )
+                            notification["Subject"] = f"🔥 Lead Reply: {row['business_name']}"
+                            notification.set_content(
+                                f"Prospect: {sender}\n"
+                                f"Business: {row['business_name']}\n"
+                                f"Website: {row['website_or_niche']}\n\n"
+                                f"Prospect's message:\n{body}\n\n"
+                                f"AI reply:\n{draft}"
+                            )
+                            try:
+                                _send_message(notification)
+                            except Exception as exc:
+                                log(
+                                    "NOTIFICATION",
+                                    f"Could not notify about reply from {sender}: {exc}",
+                                )
                     mailbox.store(message_number, "+FLAGS", "\\Seen")
                 except Exception as exc:
                     log("INBOUND", f"Could not process message: {exc}")
@@ -557,6 +670,10 @@ def main() -> None:
         except Exception as exc:
             log("OUTBOUND", f"Cycle failed: {exc}")
         try:
+            process_followups()
+        except Exception as exc:
+            log("FOLLOW-UP", f"Cycle failed: {exc}")
+        try:
             check_and_reply_to_leads()
         except Exception as exc:
             log("INBOUND", f"Inbox check failed: {exc}")
@@ -567,6 +684,10 @@ def main() -> None:
             process_outbound_leads(max_sends=1, sleep_between=False)
         except Exception as exc:
             log("OUTBOUND", f"Cycle failed: {exc}")
+        try:
+            process_followups()
+        except Exception as exc:
+            log("FOLLOW-UP", f"Cycle failed: {exc}")
         try:
             check_and_reply_to_leads()
         except Exception as exc:
